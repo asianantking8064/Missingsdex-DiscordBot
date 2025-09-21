@@ -1,4 +1,4 @@
-import discord, asyncio
+import discord, asyncio, random
 from discord import app_commands
 from discord.ext import commands
 
@@ -8,7 +8,9 @@ from ballsdex.core.models import (
     Player,
     Special,
     PrivacyPolicy,
+    balls,
 )
+from ballsdex.settings import settings
 from ballsdex.core.utils.transformers import BallEnabledTransform
 from tortoise.exceptions import DoesNotExist
 from ballsdex.packages.balls.cog import inventory_privacy
@@ -19,52 +21,58 @@ class Shop(commands.GroupCog, group_name="shop"):
         self.bot = bot  # Store the bot instance
         super().__init__()
 
-    @app_commands.command()
-    async def balance(self, interaction: discord.Interaction, user: discord.User | None = None):
-        """
-        Check your coin balance or another user's balance.
-        """
-        user_obj = user or interaction.user
-        try:
-            player = await Player.get(discord_id=user_obj.id)
-        except DoesNotExist:
-            if user_obj == interaction.user:
-                await interaction.response.send_message(
-                    "You don't have a balance yet.", ephemeral=True
-                )
-            else:
-                await interaction.response.send_message(
-                    f"{user_obj.name} doesn't have a balance yet.", ephemeral=True
-                )
-            return
+    # Box configuration with tier inclusion/exclusion rules.
+    # Tiers are computed dynamically every purchase by sorting enabled spawnable balls
+    # by ascending rarity (lower rarity value = rarer = lower tier number).
+    BOX_RULES: dict[int, dict] = {
+        1: {"qty": 3, "exclude_tiers": range(1, 20)},  # Basic Box I excludes rarest 19 tiers
+        2: {"qty": 5, "exclude_tiers": range(1, 20)},  # Basic Box II
+        3: {"qty": 7, "exclude_tiers": range(1, 20)},  # Basic Box III
+        4: {"qty": 5, "exclude_tiers": range(1, 13)},  # Deluxe Box excludes T1-T12
+        5: {"qty": 7, "exclude_tiers": range(1, 13)},  # Premium Box
+        6: {"qty":10, "exclude_tiers": range(1, 13)},  # Big Box
+        8: {"qty": 1, "include_tiers": range(1, 14)},  # Master Box only T1-T13
+        9: {"qty": 1, "include_tiers": range(1, 8)},   # Pro Box only T1-T7
+    }
 
-        # Check privacy settings if viewing another user's balance
-        if user and user != interaction.user:
-            if player.privacy_policy == PrivacyPolicy.DENY:
-                await interaction.response.send_message(
-                    "This user has set their balance to private.", ephemeral=False
-                )
-                return
-            elif player.privacy_policy == PrivacyPolicy.SAME_SERVER:
-                if not interaction.guild or interaction.guild.get_member(user_obj.id) is None:
-                    await interaction.response.send_message(
-                        "This user has set their balance to be visible only to members of the same server.",
-                        ephemeral=False,
-                    )
-                    return
+    @staticmethod
+    def _compute_tiers() -> dict[int, int]:
+        """Return mapping ball_id -> tier index (1-based) determined by rarity ordering.
 
-        embed = discord.Embed(
-            title=f"{user_obj.name}'s Balance" if user else "Your Balance",
-            description=f"Coins: **{player.coins}**",
-            color=discord.Color.gold()
+        Balls with rarity <=0 (unspawnable) are ignored. Enabled filter handled upstream.
+        """
+        ordered = sorted(
+            [b for b in balls.values() if b.enabled and b.rarity > 0],
+            key=lambda b: b.rarity,
         )
-        await interaction.response.send_message(embed=embed, ephemeral=False)
+        return {b.pk: idx + 1 for idx, b in enumerate(ordered)}
+
+    @app_commands.command(description="Show your (or another user's) coin balance")
+    async def balance(self, interaction: discord.Interaction, user: discord.User | None = None):
+        target = user or interaction.user
+        player, _ = await Player.get_or_create(discord_id=target.id)
+        await interaction.response.send_message(
+            f"{target.mention} has **{player.coins:,}** coins.", ephemeral=True
+        )
 
     @app_commands.command()
     async def view(self, interaction: discord.Interaction):
         '''
         View the shop.
         '''
+        # Price & logic configuration
+        PRICE_MAP: dict[int, int] = {
+            1: 500,   # Basic Box I
+            2: 750,   # Basic Box II
+            3: 1000,  # Basic Box III
+            4: 750,   # Deluxe Box
+            5: 1250,  # Premium Box
+            6: 1500,  # Big Box
+            7: 1000,  # Coin Pack
+            8: 5000,  # Master Box
+            9: 7500,  # Pro Box
+        }
+
         class BuyModal(discord.ui.Modal, title="Buy Item"):
             item_id = discord.ui.TextInput(
                 label="Enter the item ID you want to buy:",
@@ -77,295 +85,80 @@ class Shop(commands.GroupCog, group_name="shop"):
                 self.player = player
 
             async def on_submit(self, interaction: discord.Interaction):
-                item_id = self.item_id.value.strip()
-
-                if item_id == "1":  # Basic Box I
-                    price = 500
-
-                    if self.player.coins >= price:
-                        self.player.coins -= price
-                        await self.player.save()
-
-                        # Exclude T1-T19 (use rarity >= 0.0074 for T19+)
-                        eligible_balls = await Ball.filter(rarity__gte=0.0074)
-                        import random
-                        received_balls = random.sample(eligible_balls, k=3)
-
-                        # Give balls to player
-                        ball_names = []
-                        for ball in received_balls:
-                            await BallInstance.create(
-                                ball=ball,
-                                player=self.player,
-                                health_bonus=random.randint(-20, 20),
-                                attack_bonus=random.randint(-20, 20),
-                                defense_bonus=0,
-                            )
-                            ball_names.append(ball.country)
-                        await interaction.response.send_message(
-                            f"You bought a `Basic Box I` for `{price}` coins! Opening the box...\n"
-                            f"You received: **{', '.join(ball_names)}**",
-                            ephemeral=False,
-                        )
-                    else:
-                        await interaction.response.send_message(
-                            "You don't have enough coins to buy this item.",
-                            ephemeral=True,
-                        )
-                elif item_id == "2":  # Basic Box II
-                    price = 750
-
-                    if self.player.coins >= price:
-                        self.player.coins -= price
-                        await self.player.save()
-
-                        # Exclude T1-T19 (use rarity >= 0.0074 for T19+)
-                        eligible_balls = await Ball.filter(rarity__gte=0.0074)
-                        import random
-                        received_balls = random.sample(eligible_balls, k=5)
-
-                        # Give balls to player
-                        ball_names = []
-                        for ball in received_balls:
-                            await BallInstance.create(
-                                ball=ball,
-                                player=self.player,
-                                health_bonus=random.randint(-20, 20),
-                                attack_bonus=random.randint(-20, 20),
-                                defense_bonus=0,
-                            )
-                            ball_names.append(ball.country)
-                        await interaction.response.send_message(
-                            f"You bought a `Basic Box II` for `{price}` coins! Opening the box...\n"
-                            f"You received: **{', '.join(ball_names)}**",
-                            ephemeral=False,
-                        )
-                    else:
-                        await interaction.response.send_message(
-                            "You don't have enough coins to buy this item.",
-                            ephemeral=True,
-                        )
-                elif item_id == "3":  # Basic Box III
-                    price = 1000
-
-                    if self.player.coins >= price:
-                        self.player.coins -= price
-                        await self.player.save()
-
-                        # Exclude T1-T19 (use rarity >= 0.0074 for T19+)
-                        eligible_balls = await Ball.filter(rarity__gte=0.0074)
-                        import random
-                        received_balls = random.sample(eligible_balls, k=7)
-
-                        # Give balls to player
-                        ball_names = []
-                        for ball in received_balls:
-                            await BallInstance.create(
-                                ball=ball,
-                                player=self.player,
-                                health_bonus=random.randint(-20, 20),
-                                attack_bonus=random.randint(-20, 20),
-                                defense_bonus=0,
-                            )
-                            ball_names.append(ball.country)
-                        await interaction.response.send_message(
-                            f"You bought a `Basic Box III` for `{price}` coins! Opening the box...\n"
-                            f"You received: **{', '.join(ball_names)}**",
-                            ephemeral=False,
-                        )
-                    else:
-                        await interaction.response.send_message(
-                            "You don't have enough coins to buy this item.",
-                            ephemeral=True,
-                        )
-                elif item_id == "4":  # Deluxe Box
-                    price = 750
-
-                    if self.player.coins >= price:
-                        self.player.coins -= price
-                        await self.player.save()
-
-                        # Exclude T1-T12 (use rarity >= 0.02 for T12+)
-                        eligible_balls = await Ball.filter(rarity__gte=0.0061)
-                        import random
-                        received_balls = random.sample(eligible_balls, k=5)
-
-                        # Give balls to player
-                        ball_names = []
-                        for ball in received_balls:
-                            await BallInstance.create(
-                                ball=ball,
-                                player=self.player,
-                                health_bonus=random.randint(-20, 20),
-                                attack_bonus=random.randint(-20, 20),
-                                defense_bonus=0,
-                            )
-                            ball_names.append(ball.country)
-                        await interaction.response.send_message(
-                            f"You bought a `Deluxe Box` for `{price}` coins! Opening the box...\n"
-                            f"You received: **{', '.join(ball_names)}**",
-                            ephemeral=False,
-                        )
-                    else:
-                        await interaction.response.send_message(
-                            "You don't have enough coins to buy this item.",
-                            ephemeral=True,
-                        )
-                elif item_id == "5":  # Premium Box
-                    price = 1250
-
-                    if self.player.coins >= price:
-                        self.player.coins -= price
-                        await self.player.save()
-
-                        # Exclude T1-T12 (use rarity >= 0.02 for T12+)
-                        eligible_balls = await Ball.filter(rarity__gte=0.0061)
-                        import random
-                        received_balls = random.sample(eligible_balls, k=7)
-
-                        # Give balls to player
-                        ball_names = []
-                        for ball in received_balls:
-                            await BallInstance.create(
-                                ball=ball,
-                                player=self.player,
-                                health_bonus=random.randint(-20, 20),
-                                attack_bonus=random.randint(-20, 20),
-                                defense_bonus=0,
-                            )
-                            ball_names.append(ball.country)
-                        await interaction.response.send_message(
-                            f"You bought a `Premium Box` for `{price}` coins! Opening the box...\n"
-                            f"You received: **{', '.join(ball_names)}**",
-                            ephemeral=False,
-                        )
-                    else:
-                        await interaction.response.send_message(
-                            "You don't have enough coins to buy this item.",
-                            ephemeral=True,
-                        )
-                elif item_id == "6":  # Big Box
-                    price = 1500
-
-                    if self.player.coins >= price:
-                        self.player.coins -= price
-                        await self.player.save()
-
-                        # Exclude T1-T12 (use rarity >= 0.02 for T12+)
-                        eligible_balls = await Ball.filter(rarity__gte=0.0061)
-                        import random
-                        received_balls = random.sample(eligible_balls, k=10)
-
-                        # Give balls to player
-                        ball_names = []
-                        for ball in received_balls:
-                            await BallInstance.create(
-                                ball=ball,
-                                player=self.player,
-                                health_bonus=random.randint(-20, 20),
-                                attack_bonus=random.randint(-20, 20),
-                                defense_bonus=0,
-                            )
-                            ball_names.append(ball.country)
-                        await interaction.response.send_message(
-                            f"You bought a `Big Box` for `{price}` coins! Opening the box...\n"
-                            f"You received: **{', '.join(ball_names)}**",
-                            ephemeral=False,
-                        )
-                    else:
-                        await interaction.response.send_message(
-                            "You don't have enough coins to buy this item.",
-                            ephemeral=True,
-                        )
-                elif item_id == "7":  # Coin Pack
-                    price = 1000
-
-                    if self.player.coins >= price:
-                        self.player.coins -= price
-                        await self.player.save()
-
-                        import random
-                        coins_received = random.randint(100, 2000)
-                        self.player.coins += coins_received
-                        await self.player.save()
-
-                        await interaction.response.send_message(
-                            f"You bought a `Coin Pack` for `{price}` coins!\n"
-                            f"You received: **{coins_received}** coins!",
-                            ephemeral=False,
-                        )
-                    else:
-                        await interaction.response.send_message(
-                            "You don't have enough coins to buy this item.",
-                            ephemeral=True,
-                        )
-                elif item_id == "8":  # Master Box
-                    price = 5000
-
-                    if self.player.coins >= price:
-                        self.player.coins -= price
-                        await self.player.save()
-
-                        # Select random balls with rarity in the given list
-                        rarity_list = [0.0064, 0.0061, 0.0048, 0.0038, 0.0030, 0.0026, 0.0020]
-                        eligible_balls = await Ball.filter(rarity__in=rarity_list)
-                        import random
-                        received_ball = random.choice(eligible_balls)
-
-                        # Give ball to player
-                        await BallInstance.create(
-                            ball=received_ball,
-                            player=self.player,
-                            health_bonus=random.randint(-20, 20),
-                            attack_bonus=random.randint(-20, 20),
-                            defense_bonus=0,
-                        )
-                        await interaction.response.send_message(
-                            f"You bought a `Master Box` for `{price}` coins! Opening the box...\n"
-                            f"You received: **{received_ball.country}**",
-                            ephemeral=False,
-                        )
-                    else:
-                        await interaction.response.send_message(
-                            "You don't have enough coins to buy this item.",
-                            ephemeral=True,
-                        )
-                elif item_id == "9":  # Pro Box
-                    price = 7500
-
-                    if self.player.coins >= price:
-                        self.player.coins -= price
-                        await self.player.save()
-
-                        # Select random balls with rarity in the given list
-                        rarity_list = [0.0048, 0.0038, 0.0030, 0.0026, 0.0020]
-                        eligible_balls = await Ball.filter(rarity__in=rarity_list)
-                        import random
-                        received_ball = random.choice(eligible_balls)
-
-                        # Give ball to player
-                        await BallInstance.create(
-                            ball=received_ball,
-                            player=self.player,
-                            health_bonus=random.randint(-20, 20),
-                            attack_bonus=random.randint(-20, 20),
-                            defense_bonus=0,
-                        )
-                        await interaction.response.send_message(
-                            f"You bought a `Pro Box` for `{price}` coins! Opening the box...\n"
-                            f"You received: **{received_ball.country}**",
-                            ephemeral=False,
-                        )
-                    else:
-                        await interaction.response.send_message(
-                            "You don't have enough coins to buy this item.",
-                            ephemeral=True,
-                        )
-                else:
+                # Validate numeric
+                try:
+                    choice = int(str(self.item_id.value).strip())
+                except ValueError:
+                    await interaction.response.send_message("Invalid item ID.", ephemeral=True)
+                    return
+                if choice not in PRICE_MAP:
+                    await interaction.response.send_message("Unknown item ID.", ephemeral=True)
+                    return
+                price = PRICE_MAP[choice]
+                await self.player.refresh_from_db(fields=["coins"])
+                if self.player.coins < price:
                     await interaction.response.send_message(
-                        "Invalid item ID. Please try again.",
+                        f"You need **{price:,}** coins but only have **{self.player.coins:,}**.",
                         ephemeral=True,
                     )
+                    return
+
+                # Deduct coins
+                await self.player.adjust_coins(-price)
+
+                # Provide reward stub
+                reward_msg = ""
+                if choice in {1,2,3,4,5,6,8,9}:
+                    # Tier-aware pool selection
+                    rules = Shop.BOX_RULES.get(choice, {})
+                    qty = rules.get("qty", 1)
+                    tiers = Shop._compute_tiers()
+                    include_tiers: range | None = rules.get("include_tiers")
+                    exclude_tiers: range | None = rules.get("exclude_tiers")
+                    # Build eligible list first
+                    eligible = []
+                    for b_id, b in balls.items():
+                        if not b.enabled or b.rarity <= 0:
+                            continue
+                        tier = tiers.get(b_id)
+                        if tier is None:
+                            continue
+                        if include_tiers and tier not in include_tiers:
+                            continue
+                        if exclude_tiers and tier in exclude_tiers:
+                            continue
+                        eligible.append(b_id)
+                    if not eligible:
+                        reward_msg = "(No eligible countryballs for this box configuration.)"
+                    else:
+                        gained = []
+                        for _ in range(qty):
+                            ball_id = random.choice(eligible)
+                            ball_model = balls[ball_id]
+                            # Randomize bonuses within configured bounds; ensure not both zero
+                            # Symmetric ranges like boss rewards
+                            atk_bonus = random.randint(-settings.max_attack_bonus, settings.max_attack_bonus)
+                            hp_bonus = random.randint(-settings.max_health_bonus, settings.max_health_bonus)
+                            await BallInstance.create(
+                                ball=ball_model,
+                                player=self.player,
+                                attack_bonus=atk_bonus,
+                                health_bonus=hp_bonus,
+                            )
+                            gained.append(f"{ball_model.country} ({atk_bonus:+d}%/{hp_bonus:+d}%)")
+                        reward_msg = f"You received: {', '.join(gained)}"
+                elif choice == 7:
+                    # Coin Pack: random coins 100-2000 (refund style)
+                    gain = random.randint(100, 2000)
+                    await self.player.adjust_coins(gain)
+                    reward_msg = f"Your Coin Pack contained **{gain:,}** coins!"
+                else:
+                    reward_msg = "Purchase complete."
+
+                await interaction.response.send_message(
+                    f"Purchase successful! Remaining balance: **{self.player.coins:,}**. {reward_msg}",
+                    ephemeral=True,
+                )
 
         class BuyButton(discord.ui.View):
             def __init__(self, player):
@@ -380,7 +173,10 @@ class Shop(commands.GroupCog, group_name="shop"):
 
         embed = discord.Embed(
             title="Shop",
-            description="Use buttons to navigate and perform actions.",
+            description=(
+                "Spend your coins on boxes or packs. Use /shop balance to check funds.\n"
+                "Note: Drop pools are simplified placeholders."
+            ),
             color=discord.Color.gold()
         )
         embed.add_field(name="[1] Basic Box I", value="3 random balls, all rarities excluding T1-T19 \nPrice: **500** Coins", inline=False)

@@ -1,6 +1,6 @@
 import enum
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import discord
 from discord import app_commands
@@ -9,7 +9,16 @@ from discord.ui import Button, View, button
 from tortoise.exceptions import DoesNotExist
 from tortoise.functions import Count
 
-from ballsdex.core.models import BallInstance, DonationPolicy, Player, Trade, TradeObject, balls
+from ballsdex.core.models import (
+    BallInstance,
+    DonationPolicy,
+    Player,
+    Trade,
+    TradeObject,
+    Special,
+    balls,
+)
+from tortoise.expressions import RawSQL
 from ballsdex.core.utils.buttons import ConfirmChoiceView
 from ballsdex.core.utils.paginator import FieldPageSource, Pages
 from ballsdex.core.utils.sorting import SortingChoices, sort_balls
@@ -736,3 +745,206 @@ class Balls(commands.GroupCog, group_name=settings.players_group_cog_name):
 
         paginator = Pages(source, interaction=interaction)
         await paginator.start(ephemeral=True)
+    @app_commands.command()
+    async def collection(
+        self,
+        interaction: discord.Interaction["BallsDexBot"],
+        countryball: BallEnabledTransform | None = None,
+        ephemeral: bool = False,
+    ):
+        """
+        Show the collection of a specific countryball.
+
+        Parameters
+        ----------
+        countryball: Ball
+            The countryball you want to see the collection of
+        ephemeral: bool
+            Whether or not to send the command ephemerally.
+        """
+        await interaction.response.defer(thinking=True, ephemeral=ephemeral)
+        player, _ = await Player.get_or_create(discord_id=interaction.user.id)
+
+        query = (
+            BallInstance.filter(player=player)
+            .annotate(
+                total=RawSQL("COUNT(*)"),
+                traded=RawSQL("SUM(CASE WHEN trade_player_id IS NULL THEN 0 ELSE 1 END)"),
+                specials=RawSQL("SUM(CASE WHEN special_id IS NULL THEN 0 ELSE 1 END)"),
+            )
+            .group_by("player_id")
+        )
+        specials = (
+            BallInstance.filter(player=player)
+            .exclude(special=None)
+            .annotate(count=Count("id"))
+            .group_by("special__name")
+        )
+        if countryball:
+            query = query.filter(ball=countryball)
+            specials = specials.filter(ball=countryball)
+        counts_list = await query.values("player_id", "total", "traded", "specials")
+        specials = await specials.values("special__name", "count")
+
+        if not counts_list:
+            if countryball:
+                await interaction.followup.send(
+                    f"You don't have any {countryball.country} "
+                    f"{settings.plural_collectible_name} yet."
+                )
+            else:
+
+                await interaction.followup.send(
+                    f"You don't have any {settings.plural_collectible_name} yet."
+                )
+            return
+        counts = counts_list[0]
+        all_specials = await Special.filter(hidden=False)
+        special_emojis = {x.name: x.emoji for x in all_specials}
+
+        desc = (
+            f"**Total**: {counts['total']:,} ({counts['total'] - counts['traded']:,} caught, "
+            f"{counts['traded']:,} received from trade)\n"
+            f"**Total Specials**: {counts['specials']:,}\n\n"
+        )
+        if counts["specials"]:
+            desc += "**Specials**:\n"
+        for special in sorted(specials, key=lambda x: x["count"], reverse=True):
+            emoji = special_emojis.get(special["special__name"], "")
+            desc += f"{emoji} {special['special__name']}: {special['count']:,}\n"
+
+        embed = discord.Embed(
+            title=f"Collection of {countryball.country}" if countryball else "Total Collection",
+            description=desc,
+            color=discord.Color.blurple(),
+        )
+        embed.set_author(
+            name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url
+        )
+        if countryball:
+            emoji = self.bot.get_emoji(countryball.emoji_id)
+            if emoji:
+                embed.set_thumbnail(url=emoji.url)
+        await interaction.followup.send(embed=embed)
+
+    # Removed deprecated /missingball info command (use /missingballs info instead)
+    @app_commands.command()
+    @app_commands.checks.cooldown(1, 20, key=lambda i: i.user.id)
+    async def compare(
+        self,
+        interaction: discord.Interaction["BallsDexBot"],
+        user: discord.User,
+        special: SpecialEnabledTransform | None = None,
+    ):
+        """
+        Compare your countryballs with another user.
+
+        Parameters
+        ----------
+        user: discord.User
+            The user you want to compare with
+        special: Special
+            Filter the results of the comparison to a special event.
+        """
+        await interaction.response.defer(thinking=True)
+        if interaction.user == user:
+            await interaction.followup.send("You cannot compare with yourself.", ephemeral=True)
+            return
+
+        try:
+            player = await Player.get(discord_id=user.id)
+        except DoesNotExist:
+            await interaction.followup.send(
+                f"{user.display_name} doesn't have any {settings.plural_collectible_name} yet."
+            )
+            return
+
+        if await inventory_privacy(self.bot, interaction, player, user) is False:
+            return
+
+        bot_countryballs = {x: y.emoji_id for x, y in balls.items() if y.enabled}
+        if special:
+            bot_countryballs = {
+                x: y.emoji_id
+                for x, y in balls.items()
+                if y.enabled and (special.end_date is None or y.created_at < special.end_date)
+            }
+
+        player1, _ = await Player.get_or_create(discord_id=interaction.user.id)
+        player2, _ = await Player.get_or_create(discord_id=user.id)
+
+        blocked = await player.is_blocked(player1)
+        if blocked and not is_staff(interaction):
+            await interaction.followup.send(
+                "You cannot compare with a user that has you blocked.", ephemeral=True
+            )
+            return
+
+        blocked = await player.is_blocked(player2)
+        if blocked and not is_staff(interaction):
+            await interaction.followup.send(
+                "You cannot compare with a user that has you blocked.", ephemeral=True
+            )
+            return
+        queryset = BallInstance.filter(ball__enabled=True).distinct()
+        if special:
+            queryset = queryset.filter(special=special)
+        user1_balls = cast(
+            list[int],
+            await queryset.filter(player=player1).values_list("ball_id", flat=True),
+        )
+        user2_balls = cast(
+            list[int],
+            await queryset.filter(player=player2).values_list("ball_id", flat=True),
+        )
+        both = set(user1_balls) & set(user2_balls)
+        user1_only = set(user1_balls) - set(user2_balls)
+        user2_only = set(user2_balls) - set(user1_balls)
+        neither = set(bot_countryballs.keys()) - both - user1_only - user2_only
+
+        entries = []
+
+        def fill_fields(title: str, ids: set[int]):
+            first_field_added = False
+            buffer = ""
+
+            for ball_id in ids:
+                emoji = self.bot.get_emoji(bot_countryballs[ball_id])
+                if not emoji:
+                    continue
+
+                text = f"{emoji} "
+                if len(buffer) + len(text) > 1024:
+                    # hitting embed limits, adding an intermediate field
+                    if first_field_added:
+                        entries.append(("\u200b", buffer))
+                    else:
+                        entries.append((f"__**{title}**__", buffer))
+                        first_field_added = True
+                    buffer = ""
+                buffer += text
+
+            if buffer:  # add what's remaining
+                if first_field_added:
+                    entries.append(("\u200b", buffer))
+                else:
+                    entries.append((f"__**{title}**__", buffer))
+
+        if both:
+            fill_fields("Both have", both)
+        else:
+            entries.append(("__**Both have**__", "None"))
+        fill_fields(f"{interaction.user.display_name} has", user1_only)
+        fill_fields(f"{user.display_name} has", user2_only)
+        fill_fields("Neither have", neither)
+
+        source = FieldPageSource(entries, per_page=5, inline=False, clear_description=False)
+        special_str = f" ({special.name})" if special else ""
+        source.embed.title = (
+            f"Comparison of {interaction.user.display_name} and {user.display_name}'s "
+            f"{settings.plural_collectible_name}{special_str}"
+        )
+        source.embed.colour = discord.Colour.blurple()
+
+        pages = Pages(source=source, interaction=interaction, compact=True)
+        await pages.start()

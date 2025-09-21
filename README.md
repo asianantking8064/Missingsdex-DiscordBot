@@ -39,6 +39,54 @@ If you appreciate my work, you can support me on my [Patreon](https://patreon.co
 
 Take a look at [the contribution guide](CONTRIBUTING.md) for setting up your environment!
 
+## Secure Configuration (Bot Token & Secrets)
+
+From this fork/version onward the bot no longer requires you to commit the Discord bot token inside `config.yml`.
+
+Token resolution order:
+
+1. `BALLSDEX_BOT_TOKEN` environment variable (recommended)
+2. `DISCORD_TOKEN` environment variable (fallback)
+3. `discord-token` field in `config.yml` (legacy fallback)
+
+If none are provided the process will exit early with a clear error:
+`RuntimeError: No bot token provided. Set BALLSDEX_BOT_TOKEN or DISCORD_TOKEN env var, or fill discord-token in config.yml.`
+
+### Why this change?
+Hard‑coding secrets in version control risks accidental leakage (public forks, logs, screenshots). Environment variables or an untracked `.env` file avoid committing credentials and make rotation simpler.
+
+### Quick setup using a `.env` file
+Create a file named `.env` (DO NOT commit it) in the project root:
+
+```
+BALLSDEX_BOT_TOKEN=your_bot_token_here
+POSTGRES_PASSWORD=choose_a_strong_password
+```
+
+Then start services:
+
+```
+docker compose up -d --build
+```
+
+### Supplying the token ad‑hoc
+```
+export BALLSDEX_BOT_TOKEN=your_bot_token_here
+export POSTGRES_PASSWORD=choose_a_strong_password
+docker compose up -d --build
+```
+
+### Rotating a leaked token
+1. Regenerate the token in the Discord Developer Portal.
+2. Update your `.env` or environment variable.
+3. Restart the bot container: `docker compose restart bot`.
+4. (Optional) Invalidate old commits or purge history if you want to fully remove the old token from git (rotation alone is usually enough).
+
+### Leaving `discord-token` in config.yml
+Leaving it blank (`""`) is fine. If you fill it, ensure that file is not published in a public repository or commit history after adding secrets.
+
+---
+
 ## License
 
 This repository is released under the [MIT license](https://opensource.org/licenses/MIT).

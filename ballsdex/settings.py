@@ -1,4 +1,5 @@
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -124,7 +125,12 @@ settings = Settings()
 def read_settings(path: "Path"):
     content = yaml.load(path.read_text(), yaml.Loader)
 
-    settings.bot_token = content["discord-token"]
+    # Environment variable override precedence: BALLSDEX_BOT_TOKEN > DISCORD_TOKEN > YAML
+    env_token = (
+        os.getenv("BALLSDEX_BOT_TOKEN")
+        or os.getenv("DISCORD_TOKEN")
+    )
+    settings.bot_token = env_token or content.get("discord-token", "")
     settings.gateway_url = content.get("gateway-url")
     settings.shard_count = content.get("shard-count")
     settings.prefix = str(content.get("text-prefix") or "b.")
@@ -178,6 +184,12 @@ def read_settings(path: "Path"):
         settings.client_id = admin.get("client-id")
         settings.client_secret = admin.get("client-secret")
         settings.admin_url = admin.get("url")
+
+    # Validate presence of bot token after all sources
+    if not settings.bot_token:
+        raise RuntimeError(
+            "No bot token provided. Set BALLSDEX_BOT_TOKEN or DISCORD_TOKEN env var, or fill discord-token in config.yml."
+        )
 
     log.info("Settings loaded.")
 

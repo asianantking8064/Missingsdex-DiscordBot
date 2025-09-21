@@ -124,7 +124,6 @@ class Collector(commands.GroupCog, group_name="claim"):
             player=player,
             health_bonus=0,
             attack_bonus=0,
-            defense_bonus=0,
             special=special,
         )
 
@@ -145,6 +144,7 @@ class Collector(commands.GroupCog, group_name="claim"):
         """
         player, _ = await Player.get_or_create(discord_id=interaction.user.id)
 
+        # Fetch or create the Diamond special (parallel to Collector usage)
         try:
             special = await Special.get(name="Diamond")
         except DoesNotExist:
@@ -153,7 +153,7 @@ class Collector(commands.GroupCog, group_name="claim"):
             )
             return
 
-        # Check if the player already has a diamond instance for this ball
+        # If player already has a diamond instance for this ball, block
         already_claimed = await BallInstance.filter(
             ball=countryball, player=player, special=special
         ).exists()
@@ -163,37 +163,37 @@ class Collector(commands.GroupCog, group_name="claim"):
             )
             return
 
-        # Determine required shinies based on rarity
+        # Determine required count using clustered shiny requirements table
         rarity = countryball.rarity
-        required_shinies = 1  # default fallback
+        required_amount = 0
         for threshold, amount in DIAMOND_SHINY_REQUIREMENTS_CLUSTERED:
             if rarity <= threshold:
-                required_shinies = amount
+                required_amount = amount
                 break
+        if required_amount == 0:  # fallback if not matched (should not happen)
+            required_amount = DIAMOND_SHINY_REQUIREMENTS_CLUSTERED[-1][1]
 
-        shiny_count = await BallInstance.filter(
-            ball=countryball, player=player, shiny=True
-        ).count()
-
-        if shiny_count < required_shinies:
+        # Count player's non-special instances of this ball to evaluate eligibility
+        # Count regular (non-special) instances. Using special=None is the correct null filter.
+        player_balls = await BallInstance.filter(ball=countryball, player=player, special=None)
+        if len(player_balls) < required_amount:
             await interaction.response.send_message(
-                f"You need **{required_shinies} shiny {countryball.country} balls** to claim this diamond ball.\n"
-                f"You currently have **{shiny_count}**.",
+                f"You need **{required_amount}** shiny {countryball.country} balls (currently **{len(player_balls)}**) to claim a diamond version.",
                 ephemeral=True,
             )
             return
 
-        # Create a new BallInstance for the diamond
+        # Create the diamond BallInstance; store marker in extra_data for downstream UI if needed
         diamond_instance = await BallInstance.create(
             ball=countryball,
             player=player,
             health_bonus=0,
             attack_bonus=0,
-            defense_bonus=0,
             special=special,
+            extra_data={"diamond": True},
         )
 
         await interaction.response.send_message(
-            f"Congratulations! You have claimed a diamond {diamond_instance.ball.country}!",
+            f"Brilliant! You have forged a diamond {diamond_instance.ball.country}! ✨",
             ephemeral=True,
         )

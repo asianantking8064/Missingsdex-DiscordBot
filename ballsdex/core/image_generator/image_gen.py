@@ -30,8 +30,24 @@ credits_color_cache = {}
 
 def get_credit_color(image: Image.Image, region: tuple) -> tuple:
     image = image.crop(region)
-    brightness = sum(image.convert("L").getdata()) / image.width / image.height
+    # Cast getdata() to list for type checkers; PIL returns a sequence of ints
+    from typing import cast, Iterable
+    gray_iter = cast(Iterable[int], image.convert("L").getdata())
+    gray_values = list(gray_iter)
+    brightness = sum(gray_values) / image.width / image.height
     return (0, 0, 0, 255) if brightness > 100 else (255, 255, 255, 255)
+
+
+def _safe_open(path: Path | str) -> Image.Image:
+    """Attempt to open an image; return a transparent placeholder if missing.
+
+    Prevents the entire /balls info command from failing if a single asset is absent.
+    """
+    try:
+        return Image.open(path)
+    except FileNotFoundError:
+        # 1x1 transparent fallback
+        return Image.new("RGBA", (1, 1), (0, 0, 0, 0))
 
 
 def draw_card(ball_instance: "BallInstance", media_path: str = "./admin_panel/media/"):
@@ -39,19 +55,23 @@ def draw_card(ball_instance: "BallInstance", media_path: str = "./admin_panel/me
     ball_health = (237, 115, 101, 255)
     ball_credits = ball.credits
     card_name = ball.cached_regime.name
+    base_dir = Path(media_path)
     if special_image := ball_instance.special_card:
         card_name = getattr(ball_instance.specialcard, "name", card_name)
-        image = Image.open(media_path + special_image)
+        image = _safe_open(base_dir / special_image)
         if ball_instance.specialcard and ball_instance.specialcard.credits:
             ball_credits += f" • {ball_instance.specialcard.credits}"
     else:
-        image = Image.open(media_path + ball.cached_regime.background)
+        image = _safe_open(base_dir / ball.cached_regime.background)
     image = image.convert("RGBA")
-    icon = (
-        Image.open(media_path + ball.cached_economy.icon).convert("RGBA")
-        if ball.cached_economy
-        else None
-    )
+    icon = None
+    if ball.cached_economy:
+        icon_path = base_dir / ball.cached_economy.icon
+        icon_img = _safe_open(icon_path)
+        try:
+            icon = icon_img.convert("RGBA")  # if placeholder 1x1, still fine
+        except Exception:
+            icon = None
 
     draw = ImageDraw.Draw(image)
     draw.text(
@@ -113,7 +133,8 @@ def draw_card(ball_instance: "BallInstance", media_path: str = "./admin_panel/me
         stroke_fill=(255, 255, 255, 255),
     )
 
-    artwork = Image.open(media_path + ball.collection_card).convert("RGBA")
+    artwork_path = base_dir / ball.collection_card
+    artwork = _safe_open(artwork_path).convert("RGBA")
     image.paste(ImageOps.fit(artwork, artwork_size), CORNERS[0])  # type: ignore
 
     if icon:

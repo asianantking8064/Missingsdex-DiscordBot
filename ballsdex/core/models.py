@@ -441,6 +441,7 @@ class Player(models.Model):
         description="How you want to handle friend requests",
         default=FriendPolicy.ALLOW,
     )
+    coins = fields.IntField(description="Economy currency balance", default=0)
     balls: fields.BackwardFKRelation[BallInstance]
 
     def __str__(self) -> str:
@@ -458,6 +459,23 @@ class Player(models.Model):
     @property
     def can_be_mentioned(self) -> bool:
         return self.mention_policy == MentionPolicy.ALLOW
+
+    async def adjust_coins(self, delta: int) -> int:
+        """Atomically adjust the player's coin balance.
+
+        Negative deltas are clamped so the balance never goes below 0.
+        Returns the new balance.
+        """
+        if delta == 0:
+            return self.coins
+        # reload latest value to minimize race risk
+        await self.refresh_from_db(fields=["coins"])
+        new_balance = self.coins + delta
+        if new_balance < 0:
+            new_balance = 0
+        self.coins = new_balance
+        await self.save(update_fields=["coins"])
+        return self.coins
 
 
 class BlacklistedID(models.Model):

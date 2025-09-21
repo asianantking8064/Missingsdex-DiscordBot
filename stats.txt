@@ -1,0 +1,9 @@
+Boss:Dutch Empire
+CurrentValue:
+Users:[726501908461650012]
+
+UsersDamage:[]
+
+Balls:[<BallInstance: 94>]
+
+UsersInRound:[[726501908461650012, 1]]

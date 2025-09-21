@@ -554,6 +554,7 @@ class Player(commands.GroupCog):
             f"**Friend Policy:** {FRIEND_POLICY_MAP[player.friend_policy]}\n"
             f"**Amount of Friends:** {friends}\n"
             f"**Amount of Blocked Users:** {blocks}\n"
+            f"**Coins:** {player.coins:,}\n"
             "## Player Stats\n"
             f"**Completion:** {completion_percentage}\n"
             f"**{settings.collectible_name.title()}s Owned:** {len(balls_owned):,}\n"

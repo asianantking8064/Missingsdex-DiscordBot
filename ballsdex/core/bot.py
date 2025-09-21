@@ -6,6 +6,8 @@ import logging
 import math
 import time
 import types
+import pkgutil
+import importlib.util
 from datetime import datetime
 from typing import TYPE_CHECKING, cast
 
@@ -95,7 +97,7 @@ async def on_request_end(
 class CommandTree(app_commands.CommandTree):
     disable_time_check: bool = False
 
-    async def interaction_check(self, interaction: discord.Interaction[BallsDexBot], /) -> bool:
+    async def interaction_check(self, interaction: discord.Interaction, /) -> bool:
         # checking if the moment we receive this interaction isn't too late already
         # there is a 3 seconds limit for initial response, taking a little margin into account
         # https://discord.com/developers/docs/interactions/receiving-and-responding#responding-to-an-interaction
@@ -108,12 +110,13 @@ class CommandTree(app_commands.CommandTree):
                 )
                 return False
 
-        bot = interaction.client
+        # Cast to our bot type for attributes used below
+        bot = cast("BallsDexBot", interaction.client)
         if not bot.is_ready():
             if interaction.type != discord.InteractionType.autocomplete:
                 await interaction.response.send_message(
                     "The bot is currently starting, please wait for a few minutes... "
-                    f"({round((len(bot.shards) / bot.shard_count) * 100)}%)",
+                    f"({round((len(bot.shards) / (bot.shard_count or 1)) * 100)}%)",
                     ephemeral=True,
                 )
             return False  # wait for all shards to be connected
@@ -171,8 +174,6 @@ class BallsDexBot(commands.AutoShardedBot):
         self.catch_log: set[int] = set()
         self.command_log: set[int] = set()
         self.locked_balls = TTLCache(maxsize=99999, ttl=60 * 30)
-
-        self.owner_ids: set
 
     async def start_prometheus_server(self):
         self.prometheus_server = PrometheusServer(
@@ -287,20 +288,23 @@ class BallsDexBot(commands.AutoShardedBot):
 
         # set bot owners
         assert self.application
+        owners: set[int] = set()
         if self.application.team:
             if settings.team_owners:
-                self.owner_ids.update(m.id for m in self.application.team.members)
+                owners.update(m.id for m in self.application.team.members)
             else:
-                self.owner_ids.add(self.application.team.owner_id)
+                if self.application.team.owner_id is not None:
+                    owners.add(self.application.team.owner_id)
         else:
-            self.owner_ids.add(self.application.owner.id)
+            owners.add(self.application.owner.id)
         if settings.co_owners:
-            self.owner_ids.update(settings.co_owners)
-        if len(self.owner_ids) > 1:
-            log.info(f"{len(self.owner_ids)} users are set as bot owner.")
+            owners.update(settings.co_owners)
+        self.owner_ids = owners  # type: ignore[assignment]
+        if len(owners) > 1:
+            log.info(f"{len(owners)} users are set as bot owner.")
         else:
             log.info(
-                f"{await self.fetch_user(next(iter(self.owner_ids)))} is the owner of this bot."
+                f"{await self.fetch_user(next(iter(owners)))} is the owner of this bot."
             )
 
         await self.load_cache()
@@ -309,10 +313,66 @@ class BallsDexBot(commands.AutoShardedBot):
             log.info(f"{len(self.blacklist)} blacklisted user{grammar}.")
 
         log.info("Loading packages...")
+        # Auto-discover all subpackages inside ballsdex.packages and merge with configured list
+        try:
+            import ballsdex.packages as _bd_packages
+
+            discovered: list[str] = []
+            for modinfo in pkgutil.iter_modules(_bd_packages.__path__):  # type: ignore[attr-defined]
+                name = modinfo.name
+                # exclude private and unwanted packages
+                if name.startswith("_") or name in {"gapack", "gapacks"}:
+                    continue
+                fullname = f"ballsdex.packages.{name}"
+                # include only importable (non-namespace) packages to avoid noisy load failures
+                spec = importlib.util.find_spec(fullname)
+                if spec is None or spec.loader is None:
+                    continue
+                discovered.append(fullname)
+
+            configured = list(settings.packages or [])
+            final_packages: list[str] = []
+            seen: set[str] = set()
+
+            # Keep configured order first
+            for pkg in configured:
+                if not pkg:
+                    continue
+                # exclude unwanted packages
+                short = pkg.replace("ballsdex.packages.", "")
+                if short in {"gapack", "gapacks"}:
+                    continue
+                # normalize to full path if needed
+                normalized = pkg if pkg.startswith("ballsdex.packages.") else f"ballsdex.packages.{pkg}"
+                # prefer normalized if it's importable
+                spec = importlib.util.find_spec(normalized)
+                if spec is not None and spec.loader is not None:
+                    candidate = normalized
+                else:
+                    candidate = pkg
+                if candidate not in seen:
+                    final_packages.append(candidate)
+                    seen.add(candidate)
+            # Add discovered ones in sorted order for determinism
+            for pkg in sorted(discovered):
+                if pkg not in seen:
+                    final_packages.append(pkg)
+                    seen.add(pkg)
+
+            # Apply the final list to settings so loader and sync use it
+            settings.packages = final_packages
+            log.info(
+                "Final package list: %s",
+                ", ".join(p.replace("ballsdex.packages.", "") for p in final_packages),
+            )
+        except Exception:
+            log.error(
+                "Failed to auto-discover packages, falling back to configured list only.",
+                exc_info=True,
+            )
         await self.add_cog(Core(self))
         if self.dev:
             await self.add_cog(Dev())
-
         loaded_packages = []
         for package in settings.packages:
             package_name = package.replace("ballsdex.packages.", "")
@@ -320,17 +380,46 @@ class BallsDexBot(commands.AutoShardedBot):
             try:
                 await self.load_extension(package)
             except Exception:
+                # Fallback: try prefixed path if not already
+                if not package.startswith("ballsdex.packages."):
+                    fallback = f"ballsdex.packages.{package}"
+                    try:
+                        await self.load_extension(fallback)
+                        loaded_packages.append(fallback.replace("ballsdex.packages.", ""))
+                        continue
+                    except Exception:
+                        pass
                 log.error(f"Failed to load package {package_name}", exc_info=True)
             else:
                 loaded_packages.append(package_name)
         if loaded_packages:
-            log.info(f"Packages loaded: {', '.join(loaded_packages)}")
+            log.info("Packages loaded: %s", ", ".join(loaded_packages))
         else:
             log.info("No package loaded.")
 
         if not self.skip_tree_sync:
+            # Log how many app commands are currently registered in the tree before syncing
+            try:
+                current_tree_cmds = self.tree.get_commands()
+                log.info("Tree has %d global commands before sync.", len(current_tree_cmds))
+            except Exception:
+                current_tree_cmds = []
+
             synced_commands = await self.tree.sync()
             log.info(f"Synced {len(synced_commands)} commands.")
+
+            # Fallback: if global sync returned 0 but we have commands in the tree,
+            # attempt a limited guild sync to propagate faster and surface a non-zero count in logs.
+            if len(synced_commands) == 0 and len(current_tree_cmds) > 0:
+                guilds_synced = 0
+                for guild in list(self.guilds)[:5]:  # limit to first 5 guilds to avoid rate limits
+                    try:
+                        gsynced = await self.tree.sync(guild=guild)
+                        guilds_synced += len(gsynced)
+                    except Exception:
+                        continue
+                if guilds_synced:
+                    log.info("Additionally synced %d commands across up to 5 guilds.", guilds_synced)
             try:
                 self.assign_ids_to_app_commands(synced_commands)
             except Exception:

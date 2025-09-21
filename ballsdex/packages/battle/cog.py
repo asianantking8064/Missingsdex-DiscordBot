@@ -3,6 +3,7 @@ import random
 import sys
 from typing import TYPE_CHECKING, Dict
 from dataclasses import dataclass, field
+from typing import Optional, cast
 
 import discord
 from discord import app_commands
@@ -44,8 +45,8 @@ class GuildBattle:
     author_ready: bool = False
     opponent_ready: bool = False
     battle: BattleInstance = field(default_factory=BattleInstance)
-    current_turn: discord.Member = None  # Track whose turn it is
-    battle_message: discord.Message = None  # Store the battle embed message
+    current_turn: Optional[discord.Member] = None  # Track whose turn it is
+    battle_message: Optional[discord.Message] = None  # Store the battle embed message
     author_stats: Dict[str, Dict[str, int]] = field(default_factory=dict)  # Stats for author's balls
     opponent_stats: Dict[str, Dict[str, int]] = field(default_factory=dict)  # Stats for opponent's balls
     author_deck: list = field(default_factory=list)  # Store author's deck
@@ -79,6 +80,7 @@ def create_disabled_buttons() -> discord.ui.View:
             style=discord.ButtonStyle.danger, emoji="✖", label="Cancel", disabled=True
         )
     )
+    return view
 
 
 class Battle(commands.GroupCog):
@@ -96,6 +98,9 @@ class Battle(commands.GroupCog):
     )
 
     async def start_battle(self, interaction: discord.Interaction):
+        if interaction.guild_id is None:
+            await interaction.response.send_message("This command must be used in a server.", ephemeral=True)
+            return
         guild_battle = self.battles.get(interaction.guild_id)
         if not guild_battle or interaction.user not in (
             guild_battle.author,
@@ -284,15 +289,19 @@ class Battle(commands.GroupCog):
         view.add_item(forfeit_button)
     
         # Edit the new battle embed
-        await guild_battle.battle_message.edit(embed=embed, view=view)
+        if guild_battle.battle_message:
+            await guild_battle.battle_message.edit(embed=embed, view=view)
 
     async def attack(self, interaction: discord.Interaction):
+        if interaction.guild_id is None:
+            await interaction.response.send_message("This command must be used in a server.", ephemeral=True)
+            return
         guild_battle = self.battles.get(interaction.guild_id)
         
         # Save the decks if not already saved
-        if not guild_battle.author_deck:
+        if guild_battle and not guild_battle.author_deck:
             guild_battle.author_deck = [ball for ball in guild_battle.battle.p1_balls]
-        if not guild_battle.opponent_deck:
+        if guild_battle and not guild_battle.opponent_deck:
             guild_battle.opponent_deck = [ball for ball in guild_battle.battle.p2_balls]
         
         if not guild_battle:
@@ -390,7 +399,8 @@ class Battle(commands.GroupCog):
             winner = guild_battle.author if guild_battle.battle.p1_balls else guild_battle.opponent
             guild_battle.battle.battle_log.append(f"{winner.display_name} wins the battle!")
             await self.update_battle_embed(interaction, guild_battle, winner=winner)
-            del self.battles[interaction.guild_id]
+            if interaction.guild_id in self.battles:
+                del self.battles[interaction.guild_id]
             return
     
         # Switch turns
@@ -406,6 +416,9 @@ class Battle(commands.GroupCog):
         await self.update_battle_embed(interaction, guild_battle)
 
     async def switch_ball(self, interaction: discord.Interaction):
+        if interaction.guild_id is None:
+            await interaction.response.send_message("This command must be used in a server.", ephemeral=True)
+            return
         guild_battle = self.battles.get(interaction.guild_id)
         if not guild_battle:
             await interaction.response.send_message("No battle is currently ongoing.", ephemeral=True)
@@ -436,7 +449,7 @@ class Battle(commands.GroupCog):
                 ]
                 super().__init__(placeholder="Choose a ball to switch to...", options=options)
     
-            async def callback(self, select_interaction: discord.Interaction):
+            async def callback(self, interaction: discord.Interaction):
                 # Find the selected ball
                 selected_ball_name = self.values[0]  # The name of the selected ball
                 selected_ball_index = next(
@@ -460,8 +473,8 @@ class Battle(commands.GroupCog):
                     guild_battle.battle.battle_log.append(f"**{guild_battle.current_turn.display_name}**")
     
                     # Update the battle embed using the Battle instance
-                    await select_interaction.response.edit_message(view=None)  # Remove the dropdown menu
-                    await self.battle_instance.update_battle_embed(select_interaction, guild_battle)
+                    await interaction.response.edit_message(view=None)  # Remove the dropdown menu
+                    await self.battle_instance.update_battle_embed(interaction, guild_battle)
     
         # Create a view with the dropdown menu
         view = discord.ui.View()
@@ -471,6 +484,10 @@ class Battle(commands.GroupCog):
         await interaction.response.send_message("Select a ball to switch to:", view=view, ephemeral=True)
 
     async def forfeit(self, interaction: discord.Interaction):
+        # Ensure this is used in a guild and fetch the guild battle safely
+        if interaction.guild_id is None:
+            await interaction.response.send_message("This command must be used in a server.", ephemeral=True)
+            return
         await interaction.response.defer()
 
         guild_battle = self.battles.get(interaction.guild_id)
@@ -498,9 +515,13 @@ class Battle(commands.GroupCog):
         await self.update_battle_embed(interaction, guild_battle, winner=winner)
     
         # Clean up the battle
-        del self.battles[interaction.guild_id]
+        if interaction.guild_id in self.battles:
+            del self.battles[interaction.guild_id]
 
     async def use_ability(self, interaction: discord.Interaction):
+        if interaction.guild_id is None:
+            await interaction.response.send_message("This command must be used in a server.", ephemeral=True)
+            return
         guild_battle = self.battles.get(interaction.guild_id)
         if not guild_battle:
             await interaction.response.send_message("No battle is currently ongoing.", ephemeral=True)
@@ -566,8 +587,9 @@ class Battle(commands.GroupCog):
         # Update the battle embed
         await self.update_battle_embed(interaction, guild_battle)
 
-    async def update_battle_embed(self, interaction: discord.Interaction, guild_battle: GuildBattle, winner: discord.Member = None):
+    async def update_battle_embed(self, interaction: discord.Interaction, guild_battle: GuildBattle, winner: Optional[discord.Member] = None):
         if winner:
+            mvp_owner: Optional[discord.Member] = None
             # Set default stats for all balls in both players' decks
             for ball in guild_battle.author_deck:
                 guild_battle.author_stats.setdefault(ball.name, {"damage": 0, "kills": 0, "deaths": 0})
@@ -599,7 +621,7 @@ class Battle(commands.GroupCog):
             # Create the winner embed
             embed = discord.Embed(
                 title=f"🏆 {settings.collectible_name.title()} Battle Over!",
-                description=f"{winner.mention} is the winner! 🎉",
+                description=(f"{winner.mention} is the winner! 🎉" if winner else "Battle concluded."),
                 color=discord.Color.green(),
             )
         
@@ -608,11 +630,11 @@ class Battle(commands.GroupCog):
                 all_balls = guild_battle.battle.p1_balls + guild_battle.battle.p2_balls
                 mvp_ball_obj = next((ball for ball in all_balls if ball.name == mvp_ball), None)
         
-                if mvp_ball_obj:
+                if mvp_ball_obj and mvp_stats is not None:
                     embed.add_field(
                         name="MVP Ball (Most Damage)",
                         value=(
-                            f"{mvp_owner.mention}'s {mvp_ball_obj.emoji} **{mvp_ball_obj.name}** "
+                            f"{(mvp_owner.mention if mvp_owner else (winner.mention if winner else 'Unknown'))}'s {mvp_ball_obj.emoji} **{mvp_ball_obj.name}** "
                             f"(Damage Done: **{mvp_stats['damage']}**)"
                         ),
                         inline=False,
@@ -620,7 +642,7 @@ class Battle(commands.GroupCog):
             else:
                 embed.add_field(
                     name="MVP Ball",
-                    value=f"No MVP ball. {winner.mention} wins by default!",
+                    value=f"No MVP ball. {winner.mention if winner else 'Unknown'} wins by default!",
                     inline=False,
                 )
             
@@ -654,17 +676,12 @@ class Battle(commands.GroupCog):
     
             embed.set_footer(text="The battle has concluded. Thanks for playing!")
     
-            # Disable all buttons
+            # Clear all buttons on the message by providing an empty view
             view = discord.ui.View()
-            for row in interaction.message.components:
-                for button in row.children:
-                    if isinstance(button, discord.ui.Button):
-                        button.disabled = True
-                        view.add_item(button)
-    
+
             # Update the battle message
             if guild_battle.battle_message:
-                await guild_battle.battle_message.edit(embed=embed)
+                await guild_battle.battle_message.edit(embed=embed, view=view)
             else:
                 log.error("Battle message not found. Unable to update the embed.")
             return
@@ -682,25 +699,27 @@ class Battle(commands.GroupCog):
                 opponent_ball = guild_battle.battle.p1_balls[0] if guild_battle.battle.p1_balls else None
 
             # Trigger passive abilities for the active ball
-            for ability in active_ball.abilities:
-                if ability.is_passive and ability.trigger == "on_battlefield":
-                    ability.logic(active_ball, opponent_ball)
-                    guild_battle.battle.battle_log.append(
-                        f"{active_ball.emoji} {active_ball.name}'s ability `{ability.name}` triggered: {ability.description}"
-                    )
+            if active_ball:
+                for ability in active_ball.abilities:
+                    if ability.is_passive and ability.trigger == "on_battlefield":
+                        ability.logic(active_ball, opponent_ball)
+                        guild_battle.battle.battle_log.append(
+                            f"{active_ball.emoji} {active_ball.name}'s ability `{ability.name}` triggered: {ability.description}"
+                        )
             
             # Trigger passive abilities for the opponent's ball
-            for ability in opponent_ball.abilities:
-                if ability.is_passive and ability.trigger == "on_battlefield":
-                    ability.logic(opponent_ball, active_ball)
-                    guild_battle.battle.battle_log.append(
-                        f"{opponent_ball.emoji} {opponent_ball.name}'s ability `{ability.name}` triggered: {ability.description}"
-                    )
+            if opponent_ball:
+                for ability in opponent_ball.abilities:
+                    if ability.is_passive and ability.trigger == "on_battlefield":
+                        ability.logic(opponent_ball, active_ball)
+                        guild_battle.battle.battle_log.append(
+                            f"{opponent_ball.emoji} {opponent_ball.name}'s ability `{ability.name}` triggered: {ability.description}"
+                        )
 
             # Main battle embed creation logic
             active_ball = guild_battle.battle.p1_balls[0] if guild_battle.current_turn == guild_battle.author else guild_battle.battle.p2_balls[0]
             user_initiated_abilities = [
-                ability for ability in active_ball.abilities if not ability.is_passive and ability.trigger == "user_initiated"
+                ability for ability in (active_ball.abilities if active_ball else []) if not ability.is_passive and ability.trigger == "user_initiated"
             ]
 
             # Create buttons
@@ -728,16 +747,18 @@ class Battle(commands.GroupCog):
                 description=f"{guild_battle.author.mention} vs {guild_battle.opponent.mention}",
                 color=discord.Color.blurple(),
             )
-            embed.add_field(
-                name=f"{guild_battle.author.display_name}'s Ball",
-                value=f"{active_ball.emoji} {active_ball.name} (HP: {active_ball.health}, ATK: {active_ball.attack})",
-                inline=True,
-            )
-            embed.add_field(
-                name=f"{guild_battle.opponent.display_name}'s Ball",
-                value=f"{opponent_ball.emoji} {opponent_ball.name} (HP: {opponent_ball.health}, ATK: {opponent_ball.attack})",
-                inline=True,
-            )
+            if active_ball:
+                embed.add_field(
+                    name=f"{guild_battle.author.display_name}'s Ball",
+                    value=f"{active_ball.emoji} {active_ball.name} (HP: {active_ball.health}, ATK: {active_ball.attack})",
+                    inline=True,
+                )
+            if opponent_ball:
+                embed.add_field(
+                    name=f"{guild_battle.opponent.display_name}'s Ball",
+                    value=f"{opponent_ball.emoji} {opponent_ball.name} (HP: {opponent_ball.health}, ATK: {opponent_ball.attack})",
+                    inline=True,
+                )
             embed.add_field(
                 name="Battle Log",
                 value="\n".join(guild_battle.battle.battle_log[-5:]) or "No actions yet.",
@@ -754,14 +775,16 @@ class Battle(commands.GroupCog):
             else:
                 abilities_text = "No abilities available."
 
-            embed.add_field(
-                name=f"{active_ball.name}'s Abilities",
-                value=abilities_text,
-                inline=False,
-            )
+            if active_ball:
+                embed.add_field(
+                    name=f"{active_ball.name}'s Abilities",
+                    value=abilities_text,
+                    inline=False,
+                )
 
             # Set footer with the current player's turn
-            embed.set_footer(text=f"It is {guild_battle.current_turn.display_name}'s turn.")
+            if guild_battle.current_turn:
+                embed.set_footer(text=f"It is {guild_battle.current_turn.display_name}'s turn.")
 
             # Update the main battle embed
             if guild_battle.battle_message:
@@ -805,9 +828,12 @@ class Battle(commands.GroupCog):
                 log.error("Battle message not found. Unable to update the embed.")
 
     async def cancel_battle(self, interaction: discord.Interaction):
+        if interaction.guild_id is None:
+            await interaction.response.send_message("This command must be used in a server.", ephemeral=True)
+            return
         guild_battle = self.battles.get(interaction.guild_id)
     
-        if interaction.user not in (guild_battle.author, guild_battle.opponent):
+        if not guild_battle or interaction.user not in (guild_battle.author, guild_battle.opponent):
             await interaction.response.send_message(
                 "You aren't a part of this battle!", ephemeral=True
             )
@@ -845,14 +871,25 @@ class Battle(commands.GroupCog):
                 await interaction.response.defer()
             except discord.errors.InteractionResponded:
                 pass
-            await interaction.message.edit(embed=embed, view=view)
-            self.battles[interaction.guild_id] = None
+            # Edit the original battle message if available; otherwise try the interaction message
+            if guild_battle.battle_message:
+                await guild_battle.battle_message.edit(embed=embed, view=view)
+            elif interaction.message:
+                await interaction.message.edit(embed=embed, view=view)
+            else:
+                await interaction.followup.send("Battle cancelled.", ephemeral=True)
+            # Remove the battle from registry
+            if interaction.guild_id in self.battles:
+                del self.battles[interaction.guild_id]
 
     @app_commands.command()
     async def start(self, interaction: discord.Interaction, opponent: discord.Member):
         """
         Start a battle with a chosen user.
         """
+        if interaction.guild_id is None:
+            await interaction.response.send_message("This command must be used in a server.", ephemeral=True)
+            return
         if self.battles.get(interaction.guild_id):
             await interaction.response.send_message(
                 "A battle is already ongoing in this server. Please wait for it to finish before starting a new one.",
@@ -862,7 +899,7 @@ class Battle(commands.GroupCog):
     
         # Initialize the battle instance
         guild_battle = GuildBattle(
-            author=interaction.user, opponent=opponent
+            author=cast(discord.Member, interaction.user), opponent=opponent
         )
         self.battles[interaction.guild_id] = guild_battle
     
@@ -917,9 +954,12 @@ class Battle(commands.GroupCog):
         guild_battle.battle_message = await interaction.original_response()  # Store the message for updates
     
         # Store the interaction for later updates
-        self.interactions[interaction.guild_id] = interaction
+        if interaction.guild_id is not None:
+            self.interactions[interaction.guild_id] = interaction
 
     async def add_balls(self, interaction: discord.Interaction, countryballs):
+        if interaction.guild_id is None:
+            return
         guild_battle = self.battles.get(interaction.guild_id)
         if not guild_battle:
             return
@@ -957,13 +997,14 @@ class Battle(commands.GroupCog):
             ball_abilities = [
                 ability for ability in abilities.values() if ability.ball_name == countryball.countryball.country
             ]
+            emoji = self.bot.get_emoji(countryball.countryball.emoji_id)
             ball = BattleBall(
                 name=countryball.countryball.country,
                 owner=interaction.user.name,
                 health=countryball.health,
                 attack=countryball.attack,
                 abilities=ball_abilities,  # Assign abilities specific to this ball
-                emoji=self.bot.get_emoji(countryball.countryball.emoji_id),
+                emoji=str(emoji) if emoji else "",
             )
     
             if ball in user_balls:
@@ -973,11 +1014,14 @@ class Battle(commands.GroupCog):
             user_balls.append(ball)
             yield False
     
-        await self.update_battle_embed(
-            self.interactions[interaction.guild_id], guild_battle
-        )
+        if interaction.guild_id is not None and interaction.guild_id in self.interactions:
+            await self.update_battle_embed(
+                self.interactions[interaction.guild_id], guild_battle
+            )
 
     async def remove_balls(self, interaction: discord.Interaction, countryballs):
+        if interaction.guild_id is None:
+            return
         guild_battle = self.battles.get(interaction.guild_id)
         if not guild_battle:
             return
@@ -1008,8 +1052,8 @@ class Battle(commands.GroupCog):
                 owner=interaction.user.name,
                 health=countryball.health,
                 attack=countryball.attack,
-                abilities=define_abilities().values(),
-                emoji=self.bot.get_emoji(countryball.countryball.emoji_id),
+                abilities=list(define_abilities().values()),
+                emoji=str(self.bot.get_emoji(countryball.countryball.emoji_id) or ""),
             )
     
             if ball not in user_balls:
@@ -1019,9 +1063,10 @@ class Battle(commands.GroupCog):
             user_balls.remove(ball)
             yield False
     
-        await self.update_battle_embed(
-            self.interactions[interaction.guild_id], guild_battle
-        )
+        if interaction.guild_id is not None and interaction.guild_id in self.interactions:
+            await self.update_battle_embed(
+                self.interactions[interaction.guild_id], guild_battle
+            )
         
     @app_commands.command()
     async def add(
@@ -1039,11 +1084,12 @@ class Battle(commands.GroupCog):
                 return
 
         # Construct the message
-        attack = "{:+}".format(countryball.attack_bonus)
-        health = "{:+}".format(countryball.health_bonus)
+        cb = cast(BallInstance, countryball)
+        attack = "{:+}".format(cb.attack_bonus)
+        health = "{:+}".format(cb.health_bonus)
 
         await interaction.response.send_message(
-            f"Added `#{countryball.id} {countryball.countryball.country} ({attack}%/{health}%)`!",
+            f"Added `#{cb.pk} {cb.countryball.country} ({attack}%/{health}%)`!",
             ephemeral=True,
         )
 
@@ -1062,11 +1108,12 @@ class Battle(commands.GroupCog):
                 )
                 return
 
-        attack = "{:+}".format(countryball.attack_bonus)
-        health = "{:+}".format(countryball.health_bonus)
+        cb = cast(BallInstance, countryball)
+        attack = "{:+}".format(cb.attack_bonus)
+        health = "{:+}".format(cb.health_bonus)
 
         await interaction.response.send_message(
-            f"Removed `#{countryball.id} {countryball.countryball.country} ({attack}%/{health}%)`!",
+            f"Removed `#{cb.pk} {cb.countryball.country} ({attack}%/{health}%)`!",
             ephemeral=True,
         )
     
@@ -1078,7 +1125,7 @@ class Battle(commands.GroupCog):
         Add countryballs to a battle in bulk.
         """
         player, _ = await Player.get_or_create(discord_id=interaction.user.id)
-        balls = await countryball.ballinstances.filter(player=player)
+        balls = await BallInstance.filter(player=player, ball=countryball)
 
         count = 0
         async for dupe in self.add_balls(interaction, balls):
@@ -1129,14 +1176,14 @@ class Battle(commands.GroupCog):
         await interaction.response.send_message(f"Removed {count} {name}!", ephemeral=True)
 
     @bulk.command(name='remove')
-    async def bulk_remove(
+    async def bulk_remove_specific(
         self, interaction: discord.Interaction, countryball: BallTransform
     ):
         """
         Remove countryballs from a battle in bulk.
         """
         player, _ = await Player.get_or_create(discord_id=interaction.user.id)
-        balls = await countryball.ballinstances.filter(player=player)
+        balls = await BallInstance.filter(player=player, ball=countryball)
 
         count = 0
         async for not_in_battle in self.remove_balls(interaction, balls):
