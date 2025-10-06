@@ -386,6 +386,46 @@ class Boss(commands.GroupCog):
             ephemeral=True,
         )
 
+    @app_commands.command(name="leave", description="Leave the current boss battle")
+    async def leave(self, interaction: discord.Interaction):
+        """Allow a player to leave the ongoing boss battle."""
+        if not self.boss_enabled:
+            return await interaction.response.send_message("There is no active boss battle.", ephemeral=True)
+
+        uid = int(interaction.user.id)
+        if uid not in self.users:
+            return await interaction.response.send_message("You are not in the boss battle.", ephemeral=True)
+
+        # Remove the user from participants and clear any selections/preselections
+        try:
+            self.users.remove(uid)
+        except ValueError:
+            pass
+        self.preselected.pop(uid, None)
+        self.user_balls.pop(uid, None)
+        self.ball_health.pop(uid, None)
+        # Remove any selection record for the current round
+        self.usersinround = [p for p in self.usersinround if not (p[0] == uid and p[1] == self.round)]
+
+        await interaction.response.send_message("You have left the Boss Battle.", ephemeral=True)
+
+        # Announce in the boss channel
+        boss_channel = self.bot.get_channel(self.boss_channel_id) if self.boss_channel_id else None
+        if not isinstance(boss_channel, (discord.TextChannel, discord.Thread)):
+            ch = interaction.channel
+            boss_channel = ch if isinstance(ch, (discord.TextChannel, discord.Thread)) else None
+        if boss_channel:
+            try:
+                await boss_channel.send(f"{interaction.user.mention} has left the Boss Battle.")
+            except Exception:
+                pass
+
+        # If we're in a picking phase, check if the round should auto-resolve now
+        if self.picking and (len(self.users) == 0 or len(self.usersinround) == len(self.users)):
+            await self._end_round(interaction)
+
+        self.save_state()
+
     async def start_join_timer(self, interaction: discord.Interaction):
         ch = interaction.channel
         if not isinstance(ch, (discord.TextChannel, discord.Thread)):
